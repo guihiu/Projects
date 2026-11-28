@@ -1,8 +1,11 @@
 """Small Selenium client for a user-operated WhatsApp Web session."""
 
 import logging
+import os
 import re
 import time
+import random
+from pathlib import Path
 from typing import TypeAlias
 
 from selenium import webdriver
@@ -28,11 +31,14 @@ _UNREAD_WORDS = ("unread", "não lida", "não lido", "nao lida", "nao lido")
 _PHONE_IN_CHAT_ID = re.compile(r"(\d{7,15})@c\.us")
 _PHONE_FORMAT = re.compile(r"\+?[\d\s().-]+")
 
+def delay(a:int,b:int):
+    time.sleep(random.randint(a,b))
+
+
 
 def connection(timeout: float = 120) -> bool:
     """Open WhatsApp Web and wait for the user to finish scanning the QR code."""
     global _driver
-
     if timeout <= 0:
         raise ValueError("timeout must be greater than zero")
 
@@ -68,15 +74,15 @@ def connection(timeout: float = 120) -> bool:
     return True
 
 
-def status() -> bool:
-    """Return whether the current Chrome session is connected to WhatsApp Web."""
-    if _driver is None:
+def status(driver: webdriver.Chrome | None) -> bool:
+    """Return whether the supplied Chrome driver is connected to WhatsApp Web."""
+    if driver is None:
         return False
 
     try:
         return any(
             chat_list.is_displayed()
-            for chat_list in _driver.find_elements(By.CSS_SELECTOR, _CHAT_LIST)
+            for chat_list in driver.find_elements(By.CSS_SELECTOR, _CHAT_LIST)
         )
     except WebDriverException:
         logger.warning("Could not check the WhatsApp Web connection", exc_info=True)
@@ -99,12 +105,13 @@ def send(phone_number: str | int, message: str) -> bool:
     if not message.strip():
         raise ValueError("message must not be empty")
 
-    browser = _connected_driver()
+    driver = _driver
     try:
-        browser.get(f"https://web.whatsapp.com/send?phone={phone}")
-        message_box = WebDriverWait(browser, 30).until(
+        driver.get(f"https://web.whatsapp.com/send?phone={phone}")
+        message_box = WebDriverWait(driver, 30).until(
             EC.presence_of_element_located((By.CSS_SELECTOR, _MESSAGE_INPUT))
         )
+        delay(5,10)
         message_box.click()
         lines = message.splitlines() or [message]
         for index, line in enumerate(lines):
@@ -114,10 +121,11 @@ def send(phone_number: str | int, message: str) -> bool:
                 message_box.send_keys(line)
 
         previous_count = len(
-            browser.find_elements(By.CSS_SELECTOR, "#main div.message-out")
+            driver.find_elements(By.CSS_SELECTOR, "#main div.message-out")
         )
+        delay(2,5)
         message_box.send_keys(Keys.ENTER)
-        WebDriverWait(browser, 15).until(
+        WebDriverWait(driver, 15).until(
             lambda driver: len(
                 driver.find_elements(By.CSS_SELECTOR, "#main div.message-out")
             )
@@ -128,6 +136,109 @@ def send(phone_number: str | int, message: str) -> bool:
         return False
     except WebDriverException:
         logger.exception("Could not send a message through WhatsApp Web")
+        return False
+
+    return True
+
+
+def send_file(
+    phone_number: str | int,
+    message: str,
+    file: str | os.PathLike[str],
+) -> bool:
+    """Send one local file to a phone number, with an optional caption."""
+    if isinstance(phone_number, bool) or not isinstance(phone_number, (str, int)):
+        raise TypeError("phone_number must be a string or integer")
+    if not isinstance(message, str):
+        raise TypeError("message must be a string")
+
+    phone_text = str(phone_number).strip()
+    if not _PHONE_FORMAT.fullmatch(phone_text):
+        raise ValueError("phone_number may contain only digits and common separators")
+    phone = re.sub(r"\D", "", phone_text)
+    if not 7 <= len(phone) <= 15:
+        raise ValueError("phone_number must contain between 7 and 15 digits")
+
+    file_path = Path(file).expanduser().resolve(strict=True)
+    if not file_path.is_file():
+        raise ValueError("file must be a path to a file")
+
+    driver = _driver
+    if not status(driver):
+        logger.warning("Cannot send a file without an active WhatsApp Web session")
+        return False
+
+    try:
+        driver.get(f"https://web.whatsapp.com/send?phone={phone}")
+        WebDriverWait(driver, 30).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, _MESSAGE_INPUT))
+        )
+
+        attach_button = WebDriverWait(driver, 15).until(
+            EC.element_to_be_clickable(
+                (
+                    By.CSS_SELECTOR,
+                    "button[data-testid='attach-menu-plus'], "
+                    "[data-testid='attach-menu-plus'], "
+                    "button[aria-label='Attach'], button[aria-label='Anexar']",
+                )
+            )
+        )
+        attach_button.click()
+        document_option = WebDriverWait(driver, 15).until(
+            EC.element_to_be_clickable(
+                (
+                    By.CSS_SELECTOR,
+                    "[data-testid='attach-document'], "
+                    "[aria-label='Document'], [aria-label='Documento']",
+                )
+            )
+        )
+        document_option.click()
+
+        file_inputs = WebDriverWait(driver, 15).until(
+            lambda browser: browser.find_elements(
+                By.CSS_SELECTOR, "input[type='file']"
+            )
+        )
+        document_inputs = [
+            element
+            for element in file_inputs
+            if not any(
+                media_type in (element.get_attribute("accept") or "").casefold()
+                for media_type in ("image/", "video/")
+            )
+        ]
+        if not document_inputs:
+            logger.error("WhatsApp Web did not expose a document upload input")
+            return False
+        document_inputs[-1].send_keys(str(file_path))
+
+        message_box = WebDriverWait(driver, 15).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, _MESSAGE_INPUT))
+        )
+        if message:
+            for index, line in enumerate(message.splitlines() or [message]):
+                if index:
+                    message_box.send_keys(Keys.SHIFT, Keys.ENTER)
+                if line:
+                    message_box.send_keys(line)
+
+        previous_count = len(
+            driver.find_elements(By.CSS_SELECTOR, "#main div.message-out")
+        )
+        message_box.send_keys(Keys.ENTER)
+        WebDriverWait(driver, 30).until(
+            lambda browser: len(
+                browser.find_elements(By.CSS_SELECTOR, "#main div.message-out")
+            )
+            > previous_count
+        )
+    except TimeoutException:
+        logger.warning("File was not confirmed by WhatsApp Web")
+        return False
+    except WebDriverException:
+        logger.exception("Could not send a file through WhatsApp Web")
         return False
 
     return True
@@ -246,13 +357,9 @@ def _contact_name(browser: webdriver.Chrome) -> str:
 
 
 if __name__=='__main__':
-
     teste=connection()
-    print(status())
-    time.sleep(5)
-    phone_number="+5599984803624"
-    send(phone_number," esta funcionando ")
-    time.sleep(5)
+
+
     
     
 
