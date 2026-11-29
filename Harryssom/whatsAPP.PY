@@ -1,12 +1,11 @@
 """Small Selenium client for a user-operated WhatsApp Web session."""
 
 import logging
-import os
+from os import PathLike
+from pathlib import Path
 import re
 import time
 import random
-from pathlib import Path
-from typing import TypeAlias
 
 from selenium import webdriver
 from selenium.common.exceptions import (
@@ -22,60 +21,51 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 logger = logging.getLogger(__name__)
 
-Message: TypeAlias = tuple[str, str, str]
-_driver: webdriver.Chrome | None = None
 _CHAT_LIST = "#pane-side"
 _MESSAGE_INPUT = "footer [contenteditable='true']"
+_OUTGOING_MESSAGES = "#main div.message-out"
 _INCOMING_MESSAGES = "#main div.message-in"
 _UNREAD_WORDS = ("unread", "não lida", "não lido", "nao lida", "nao lido")
 _PHONE_IN_CHAT_ID = re.compile(r"(\d{7,15})@c\.us")
-_PHONE_FORMAT = re.compile(r"\+?[\d\s().-]+")
 
 def delay(a:int,b:int):
     time.sleep(random.randint(a,b))
 
+def wait(driver: webdriver.Chrome, timeout: float = 1) -> bool:
+    """Wait until the current page has finished loading."""
+    WebDriverWait(driver, timeout).until(
+        lambda browser: browser.execute_script("return document.readyState")
+        == "complete"
+    )
+    return True
 
-
-def connection(timeout: float = 120) -> bool:
-    """Open WhatsApp Web and wait for the user to finish scanning the QR code."""
-    global _driver
+def connection(timeout: float = 120) -> webdriver.Chrome | None:
+    """Open WhatsApp Web and return the driver after the user logs in."""
     if timeout <= 0:
         raise ValueError("timeout must be greater than zero")
 
-    if _driver is not None:
-        try:
-            if _driver.find_elements(By.CSS_SELECTOR, _CHAT_LIST):
-                return True
-            _quit_browser(_driver)
-        except WebDriverException:
-            logger.warning("Existing WhatsApp Web session is no longer available")
-        _driver = None
-
-    browser: webdriver.Chrome | None = None
+    driver: webdriver.Chrome | None = None
     try:
-        browser = webdriver.Chrome()
-        browser.maximize_window()
-        browser.get("https://web.whatsapp.com/")
-        WebDriverWait(browser, timeout).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, _CHAT_LIST))
-        )
+        driver = webdriver.Chrome()
+        driver.maximize_window()
+        driver.get("https://web.whatsapp.com/")
+        wait(driver, timeout)
+        WebDriverWait(driver, timeout).until(status)
     except TimeoutException:
-        logger.warning("WhatsApp Web login timed out; scan the QR code and try again")
-        if browser is not None:
-            _quit_browser(browser)
-        return False
+        logger.warning("WhatsApp Web login timed out; scan the QR code and retry")
+        if driver is not None:
+            _quit_driver(driver)
+        return None
     except WebDriverException:
         logger.exception("Could not start or connect to WhatsApp Web")
-        if browser is not None:
-            _quit_browser(browser)
-        return False
+        if driver is not None:
+            _quit_driver(driver)
+        return None
 
-    _driver = browser
-    return True
-
+    return driver
 
 def status(driver: webdriver.Chrome | None) -> bool:
-    """Return whether the supplied Chrome driver is connected to WhatsApp Web."""
+    """Return whether this driver has an active WhatsApp Web session."""
     if driver is None:
         return False
 
@@ -88,46 +78,85 @@ def status(driver: webdriver.Chrome | None) -> bool:
         logger.warning("Could not check the WhatsApp Web connection", exc_info=True)
         return False
 
+def _verify_number(phone_number: str | int) -> bool:
+    """Return whether a phone number contains 7 to 15 digits."""
+    if isinstance(phone_number, bool):
+        return False
 
-def send(phone_number: str | int, message: str) -> bool:
-    """Send one text message to a phone number in international format."""
-    if isinstance(phone_number, bool) or not isinstance(phone_number, (str, int)):
-        raise TypeError("phone_number must be a string or integer")
-    if not isinstance(message, str):
-        raise TypeError("message must be a string")
+    value = str(phone_number).strip()
+    if not re.fullmatch(r"\+?[0-9\s().-]+", value):
+        return False
 
-    phone_text = str(phone_number).strip()
-    if not _PHONE_FORMAT.fullmatch(phone_text):
-        raise ValueError("phone_number may contain only digits and common separators")
-    phone = re.sub(r"\D", "", phone_text)
-    if not 7 <= len(phone) <= 15:
-        raise ValueError("phone_number must contain between 7 and 15 digits")
-    if not message.strip():
-        raise ValueError("message must not be empty")
+    digits = re.sub(r"[^0-9]", "", value)
+    return 7 <= len(digits) <= 15
 
-    driver = _driver
+def send(
+    phone_number: str | int,
+    mensage: str | PathLike[str],
+    driver: webdriver.Chrome | None,
+) -> bool:
+    """Send text or a local file; image/video files are sent as media."""
+    if not _verify_number(phone_number):
+        logger.warning("Cannot send a message: invalid phone number")
+        return False
+    if driver is None or not status(driver):
+        logger.warning("Cannot send without an active WhatsApp Web session")
+        return False
+
+    phone = re.sub(r"[^0-9]", "", str(phone_number))
+    if isinstance(mensage, PathLike):
+        try:
+            file_path = Path(mensage).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            logger.warning("The provided file path does not exist")
+            return False
+        if not file_path.is_file():
+            logger.warning("The provided path is not a file")
+            return False
+        return _send_file(driver, phone, file_path)
+    else:
+        try:
+            candidate = Path(mensage).expanduser()
+            is_file = candidate.is_file()
+        except (OSError, ValueError, RuntimeError):
+            logger.warning("Could not inspect whether the message is a file path")
+            return False
+        if is_file:
+            try:
+                file_path = candidate.resolve(strict=True)
+            except (OSError, ValueError, RuntimeError):
+                logger.warning("Could not resolve the provided file path")
+                return False
+            return _send_file(driver, phone, file_path)
+
+    if not mensage.strip():
+        logger.warning("Cannot send an empty message")
+        return False
+    return _send_text(driver, phone, mensage)
+
+def _send_text(driver: webdriver.Chrome, phone: str, message: str) -> bool:
     try:
         driver.get(f"https://web.whatsapp.com/send?phone={phone}")
+        wait(driver)
         message_box = WebDriverWait(driver, 30).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, _MESSAGE_INPUT))
+            EC.element_to_be_clickable((By.CSS_SELECTOR, _MESSAGE_INPUT))
         )
-        delay(5,10)
+        delay(3,10)
         message_box.click()
-        lines = message.splitlines() or [message]
-        for index, line in enumerate(lines):
+        for index, line in enumerate(message.splitlines() or [message]):
             if index:
                 message_box.send_keys(Keys.SHIFT, Keys.ENTER)
             if line:
                 message_box.send_keys(line)
 
         previous_count = len(
-            driver.find_elements(By.CSS_SELECTOR, "#main div.message-out")
+            driver.find_elements(By.CSS_SELECTOR, _OUTGOING_MESSAGES)
         )
-        delay(2,5)
+        delay(3,10)
         message_box.send_keys(Keys.ENTER)
         WebDriverWait(driver, 15).until(
-            lambda driver: len(
-                driver.find_elements(By.CSS_SELECTOR, "#main div.message-out")
+            lambda browser: len(
+                browser.find_elements(By.CSS_SELECTOR, _OUTGOING_MESSAGES)
             )
             > previous_count
         )
@@ -141,39 +170,23 @@ def send(phone_number: str | int, message: str) -> bool:
     return True
 
 
-def send_file(
-    phone_number: str | int,
-    message: str,
-    file: str | os.PathLike[str],
+def _send_file(
+    driver: webdriver.Chrome,
+    phone: str,
+    file_path: Path,
 ) -> bool:
-    """Send one local file to a phone number, with an optional caption."""
-    if isinstance(phone_number, bool) or not isinstance(phone_number, (str, int)):
-        raise TypeError("phone_number must be a string or integer")
-    if not isinstance(message, str):
-        raise TypeError("message must be a string")
-
-    phone_text = str(phone_number).strip()
-    if not _PHONE_FORMAT.fullmatch(phone_text):
-        raise ValueError("phone_number may contain only digits and common separators")
-    phone = re.sub(r"\D", "", phone_text)
-    if not 7 <= len(phone) <= 15:
-        raise ValueError("phone_number must contain between 7 and 15 digits")
-
-    file_path = Path(file).expanduser().resolve(strict=True)
-    if not file_path.is_file():
-        raise ValueError("file must be a path to a file")
-
-    driver = _driver
-    if not status(driver):
-        logger.warning("Cannot send a file without an active WhatsApp Web session")
-        return False
-
+    media_extensions = {
+        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".heif",
+        ".tif", ".tiff", ".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp",
+        ".3gpp", ".m4v",
+    }
+    is_media = file_path.suffix.casefold() in media_extensions
     try:
         driver.get(f"https://web.whatsapp.com/send?phone={phone}")
+        wait(driver)
         WebDriverWait(driver, 30).until(
             EC.presence_of_element_located((By.CSS_SELECTOR, _MESSAGE_INPUT))
         )
-
         attach_button = WebDriverWait(driver, 15).until(
             EC.element_to_be_clickable(
                 (
@@ -185,52 +198,62 @@ def send_file(
             )
         )
         attach_button.click()
-        document_option = WebDriverWait(driver, 15).until(
+        if is_media:
+            option_selector = (
+                "[data-testid='attach-image'], "
+                "[aria-label='Photos & Videos'], "
+                "[aria-label='Fotos e vídeos']"
+            )
+        else:
+            option_selector = (
+                "[data-testid='attach-document'], "
+                "[aria-label='Document'], [aria-label='Documento']"
+            )
+        option = WebDriverWait(driver, 15).until(
             EC.element_to_be_clickable(
-                (
-                    By.CSS_SELECTOR,
-                    "[data-testid='attach-document'], "
-                    "[aria-label='Document'], [aria-label='Documento']",
-                )
+                (By.CSS_SELECTOR, option_selector)
             )
         )
-        document_option.click()
+        option.click()
 
-        file_inputs = WebDriverWait(driver, 15).until(
+        inputs = WebDriverWait(driver, 15).until(
             lambda browser: browser.find_elements(
                 By.CSS_SELECTOR, "input[type='file']"
             )
         )
-        document_inputs = [
-            element
-            for element in file_inputs
-            if not any(
-                media_type in (element.get_attribute("accept") or "").casefold()
-                for media_type in ("image/", "video/")
-            )
-        ]
-        if not document_inputs:
-            logger.error("WhatsApp Web did not expose a document upload input")
+        if is_media:
+            candidates = [
+                element
+                for element in inputs
+                if any(
+                    kind in (element.get_attribute("accept") or "").casefold()
+                    for kind in ("image/", "video/")
+                )
+            ]
+        else:
+            candidates = [
+                element
+                for element in inputs
+                if not any(
+                    kind in (element.get_attribute("accept") or "").casefold()
+                    for kind in ("image/", "video/")
+                )
+            ]
+        if not candidates:
+            logger.error("WhatsApp Web did not expose a compatible file input")
             return False
-        document_inputs[-1].send_keys(str(file_path))
+        candidates[-1].send_keys(str(file_path))
 
         message_box = WebDriverWait(driver, 15).until(
             EC.presence_of_element_located((By.CSS_SELECTOR, _MESSAGE_INPUT))
         )
-        if message:
-            for index, line in enumerate(message.splitlines() or [message]):
-                if index:
-                    message_box.send_keys(Keys.SHIFT, Keys.ENTER)
-                if line:
-                    message_box.send_keys(line)
-
         previous_count = len(
-            driver.find_elements(By.CSS_SELECTOR, "#main div.message-out")
+            driver.find_elements(By.CSS_SELECTOR, _OUTGOING_MESSAGES)
         )
         message_box.send_keys(Keys.ENTER)
         WebDriverWait(driver, 30).until(
             lambda browser: len(
-                browser.find_elements(By.CSS_SELECTOR, "#main div.message-out")
+                browser.find_elements(By.CSS_SELECTOR, _OUTGOING_MESSAGES)
             )
             > previous_count
         )
@@ -243,82 +266,103 @@ def send_file(
 
     return True
 
+def send_photo(driver: webdriver.Chrome,
+    phone: str,
+    file_path: Path):
+        return _send_file(driver,phone,file_path)
 
-def receive(timeout: float | None = None, poll_interval: float = 1) -> Message | None:
-    """Wait for an unread chat and return (phone number, message text, contact name).
+def send_video(driver: webdriver.Chrome,
+    phone: str,
+    file_path: Path):
+        return _send_file(driver,phone,file_path)
 
-    If timeout is None, keep waiting. A timed-out call returns None.
-    """
-    if timeout is not None and timeout < 0:
-        raise ValueError("timeout must not be negative")
-    if poll_interval <= 0:
-        raise ValueError("poll_interval must be greater than zero")
-
-    browser = _connected_driver()
-    deadline = None if timeout is None else time.monotonic() + timeout
-    while deadline is None or time.monotonic() <= deadline:
-        for chat in _unread_chats(browser):
+def _receive(driver: webdriver.Chrome) -> tuple[str, str, str] | None:
+    """Read the latest incoming message as (message, phone number, contact name)."""
+    unread_chats = _unread_chats(driver)
+    print("receive")
+    delay(5,10)
+    if unread_chats:
+        for chat in unread_chats:
             try:
                 phone = _phone_from_chat(chat)
                 chat.click()
-                WebDriverWait(browser, 15).until(
+                WebDriverWait(driver, 15).until(
                     EC.presence_of_element_located(
                         (By.CSS_SELECTOR, _INCOMING_MESSAGES)
                     )
                 )
-                messages = browser.find_elements(
-                    By.CSS_SELECTOR, _INCOMING_MESSAGES
-                )
-                if not messages:
-                    continue
-
-                message = messages[-1]
-                text_parts = [
-                    item.get_attribute("innerText").strip()
-                    for item in message.find_elements(
-                        By.CSS_SELECTOR, "span.selectable-text"
-                    )
-                    if item.get_attribute("innerText")
-                ]
-                text = "\n".join(text_parts) if text_parts else message.text.strip()
-                name = _contact_name(browser)
-                if not phone:
-                    raise RuntimeError(
-                        "WhatsApp Web did not expose a phone number for this chat"
-                    )
-                if text:
-                    return phone, text, name
+                received = _message_from_chat(driver, phone)
+                if received is not None:
+                    return received
             except StaleElementReferenceException:
                 continue
             except TimeoutException:
-                logger.debug("Unread chat did not expose an incoming message in time")
+                logger.debug(
+                    "Unread chat did not expose an incoming message in time"
+                )
+        return None
 
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            time.sleep(min(poll_interval, remaining))
-        else:
-            time.sleep(poll_interval)
-
-    return None
-
-
-def _connected_driver() -> webdriver.Chrome:
-    if _driver is None:
-        raise RuntimeError("Call connection() and scan the WhatsApp Web QR code first")
-    return _driver
+    active_chats = driver.find_elements(By.CSS_SELECTOR, "#main")
+    if not active_chats:
+        return None
+    return _message_from_chat(
+        driver, _phone_for_active_chat(driver, active_chats[0])
+    )
 
 
-def _quit_browser(browser: webdriver.Chrome) -> None:
-    try:
-        browser.quit()
-    except WebDriverException:
-        logger.debug("Could not close the Chrome session cleanly", exc_info=True)
+def _message_from_chat(
+    driver: webdriver.Chrome,
+    phone: str,
+) -> tuple[str, str, str] | None:
+    messages = driver.find_elements(By.CSS_SELECTOR, _INCOMING_MESSAGES)
+    print("chat")
+    time.sleep(5)
+    if not messages:
+        return None
+
+    latest_message = messages[-1]
+    text_parts = [
+        text
+        for element in latest_message.find_elements(
+            By.CSS_SELECTOR, "span.selectable-text"
+        )
+        if (text := (element.get_attribute("innerText") or "").strip())
+    ]
+    message = (
+        "\n".join(text_parts)
+        if text_parts
+        else latest_message.text.strip()
+    )
+    if not message:
+        return None
+
+    if not phone:
+        raise RuntimeError(
+            "WhatsApp Web did not expose a phone number for this chat"
+        )
+    return message, phone, _contact_name(driver)
 
 
-def _unread_chats(browser: webdriver.Chrome) -> list[WebElement]:
-    chats = browser.find_elements(
+def listen(driver: webdriver.Chrome) -> tuple[str, str, str]:
+    """Wait for a new message and return (message, phone number, contact name)."""
+    previous_count = len(
+        driver.find_elements(By.CSS_SELECTOR, _INCOMING_MESSAGES)
+    )
+    while True:
+        unread_chats = _unread_chats(driver)
+        current_count = len(
+            driver.find_elements(By.CSS_SELECTOR, _INCOMING_MESSAGES)
+        )
+        if unread_chats or current_count > previous_count:
+            received = _receive(driver)
+            if received is not None:
+                return received
+        previous_count = current_count
+        print("listen")
+        time.sleep(1)
+
+def _unread_chats(driver: webdriver.Chrome) -> list[WebElement]:
+    chats = driver.find_elements(
         By.CSS_SELECTOR,
         "#pane-side [data-testid='cell-frame-container'], "
         "#pane-side [role='listitem']",
@@ -328,8 +372,8 @@ def _unread_chats(browser: webdriver.Chrome) -> list[WebElement]:
         labels = [
             chat.get_attribute("aria-label") or "",
             *(
-                item.get_attribute("aria-label") or ""
-                for item in chat.find_elements(By.CSS_SELECTOR, "[aria-label]")
+                element.get_attribute("aria-label") or ""
+                for element in chat.find_elements(By.CSS_SELECTOR, "[aria-label]")
             ),
         ]
         if any(
@@ -350,17 +394,48 @@ def _phone_from_chat(chat: WebElement) -> str:
     return ""
 
 
-def _contact_name(browser: webdriver.Chrome) -> str:
-    names = browser.find_elements(By.CSS_SELECTOR, "#main header span[title]")
-    return names[0].get_attribute("title") if names else ""
+def _phone_for_active_chat(
+    driver: webdriver.Chrome,
+    active_chat: WebElement,
+) -> str:
+    phone = _phone_from_chat(active_chat)
+    if phone:
+        return phone
+
+    contact_name = _contact_name(driver).casefold()
+    if not contact_name:
+        return ""
+    chats = driver.find_elements(
+        By.CSS_SELECTOR,
+        "#pane-side [data-testid='cell-frame-container'], "
+        "#pane-side [role='listitem']",
+    )
+    for chat in chats:
+        names = chat.find_elements(By.CSS_SELECTOR, "[title]")
+        if any(
+            (element.get_attribute("title") or "").casefold() == contact_name
+            for element in names
+        ):
+            phone = _phone_from_chat(chat)
+            if phone:
+                return phone
+    return ""
 
 
+def _contact_name(driver: webdriver.Chrome) -> str:
+    names = driver.find_elements(By.CSS_SELECTOR, "#main header span[title]")
+    return (names[0].get_attribute("title") or "") if names else ""
+
+def _quit_driver(driver: webdriver.Chrome) -> None:
+    try:
+        driver.quit()
+    except WebDriverException:
+        logger.debug("Could not close the Chrome session cleanly", exc_info=True)
 
 if __name__=='__main__':
-    teste=connection()
-
-
-    
+    driver = connection()
+    send(driver=driver, phone_number=5599984803624, mensage="funciona")
     
 
-    
+    if driver is not None:
+        print(listen(driver))
