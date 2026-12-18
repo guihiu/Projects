@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import time
 import random
-from typing import Protocol
+
 
 from selenium import webdriver
 from selenium.common.exceptions import (
@@ -196,7 +196,7 @@ def _send(
         logger.warning("Unsupported file type: %s", extension or "(no extension)")
         return False
 
-    if not pick(driver, phone_number):
+    if not pick(driver, phone_number,):
         return False
 
     is_media = extension in media_extensions
@@ -207,7 +207,7 @@ def _send(
         attach_button = WebDriverWait(driver, 15).until(
             EC.element_to_be_clickable(
                 (
-                    By.CSS_SELECTOR,
+                    str(By.CSS_SELECTOR),
                     "button[data-testid='attach-menu-plus'], "
                     "[data-testid='attach-menu-plus'], "
                     "button[aria-label='Attach'], button[aria-label='Anexar']",
@@ -279,9 +279,16 @@ def _message_from_chat(
     driver: webdriver.Chrome,
     phone: str,
 ) -> tuple[str, str, str] | None:
-    messages = driver.find_elements(By.CSS_SELECTOR, _INCOMING_MESSAGES)
     print("chat")
-    time.sleep(5)
+    try:
+        messages = WebDriverWait(driver, 10).until(
+            lambda browser: browser.find_elements(
+                By.CSS_SELECTOR, _INCOMING_MESSAGES
+            )
+        )
+    except TimeoutException:
+        logger.warning("No incoming message appeared in the selected chat")
+        return None
     if not messages:
         return None
 
@@ -308,15 +315,26 @@ def _message_from_chat(
     return message, phone, _contact_name(driver)
 
 def listen(driver: webdriver.Chrome) -> tuple[str, str, str]:
-    """Wait for a new message and return (message, phone number, contact name)."""
-
+    """Wait until a chat is unread, then return its latest incoming message."""
     while True:
-        unread_chats = _unread_chats(driver)
-        phone_number = _phone_from_chat(unread_chats[0]) if unread_chats else ""
-        if unread_chats and phone_number:
-            print("recebeu")
-            return receive(driver, phone_number) # type: ignore
-        print("listen")
+        for chat in _unread_chats(driver):
+            phone_number = _phone_from_chat(chat)
+            if not phone_number:
+                chat.click()
+                phone_number = _phone_for_active_chat(driver, chat)
+            if not phone_number:
+                raise RuntimeError(
+                    "WhatsApp Web marked a chat as unread, but its phone number "
+                    "could not be extracted"
+                )
+
+            message = receive(driver, phone_number)
+            if message is not None:
+                return message
+            logger.warning(
+                "An unread chat was detected, but its message could not be read"
+            )
+        print("No unread chats found, waiting for 1 second before checking again...")
         time.sleep(1)
 
 def _unread_chats(driver: webdriver.Chrome) -> list[WebElement]:
@@ -329,16 +347,24 @@ def _unread_chats(driver: webdriver.Chrome) -> list[WebElement]:
     for chat in chats:
         labels = [
             chat.get_attribute("aria-label") or "",
+            chat.get_attribute("title") or "",
             *(
                 element.get_attribute("aria-label") or ""
                 for element in chat.find_elements(By.CSS_SELECTOR, "[aria-label]")
             ),
         ]
-        if any(
+        has_unread_label = any(
             word in label.casefold()
             for label in labels
             for word in _UNREAD_WORDS
-        ):
+        )
+        has_unread_badge = bool(
+            chat.find_elements(
+                By.CSS_SELECTOR,
+                "[data-testid*='unread' i], [data-icon*='unread' i]",
+            )
+        )
+        if has_unread_label or has_unread_badge:
             unread_chats.append(chat)
     return unread_chats
 
@@ -394,6 +420,7 @@ if __name__=='__main__':
         raise RuntimeError("Could not connect to WhatsApp Web")
 
     listen(driver)
+    
    
  
 
